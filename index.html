@@ -1,0 +1,1082 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>🧠 AI 사고 기록장</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+*{box-sizing:border-box;}
+body{margin:0;font-family:'Apple SD Gothic Neo',system-ui,-apple-system,sans-serif;background:#f5f3ff;}
+@keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+.fi{animation:fadeIn .35s ease;}
+input,select,textarea,button{font-family:inherit;}
+::-webkit-scrollbar{width:5px;}
+::-webkit-scrollbar-thumb{background:#c4b5fd;border-radius:3px;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+/* ════════════════════════════════════════════════════════
+   ★★★ API 키 설정 — 이 줄만 수정하세요 ★★★
+   예) const API_KEY = 'sk-ant-api03-xxxx...';
+════════════════════════════════════════════════════════ */
+const API_KEY = 'YOUR_API_KEY_HERE';
+
+/* ════════════════════════════════════════════════════════
+   전역 누적 저장소 (페이지 새로고침 전까지 유지)
+════════════════════════════════════════════════════════ */
+let _recs = [];
+let _subs = [];
+const DB = {
+  push: (r) => { _recs = [..._recs, r]; _subs.forEach(f => f([..._recs])); },
+  all:  ()  => [..._recs],
+  byKey:(k) => _recs.filter(r => r.skey === k),
+  sub:  (f) => { _subs.push(f); return () => { _subs = _subs.filter(s => s !== f); }; }
+};
+
+/* ════════════════════════════════════════════════════════
+   CSV 다운로드 (Google Sheets 호환 UTF-8 BOM)
+════════════════════════════════════════════════════════ */
+function exportCSV(rows, filename) {
+  const HEADERS = [
+    '학년','반','번호','이름','차시','날짜','주제',
+    '프롬프트','AI점수','AI레벨','AI피드백','태그',
+    '명확성','구체성','주제적합','창의성','논리성',
+    '프로그래밍성장','협업성찰','채점방식'
+  ];
+  const esc = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const body = rows.map(r => [
+    r.grade, r.cls, r.num, r.name, r.session, r.date,
+    esc(r.topic), esc(r.prompt),
+    r.score, r.level, esc(r.comment), esc((r.tags||[]).join(', ')),
+    r.s1, r.s2, r.s3, r.s4, r.s5,
+    esc(r.ref1), esc(r.ref2), r.src==='ai'?'Claude AI':'자동채점'
+  ].join(','));
+  const csv = '\uFEFF' + [HEADERS.join(','), ...body].join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+/* ════════════════════════════════════════════════════════
+   로컬 자동 채점 (API 실패 시 항상 작동하는 폴백)
+════════════════════════════════════════════════════════ */
+function autoScore(prompt, topic) {
+  const len = prompt.length;
+  const hasCode    = /(def |for |if |range|print|함수|변수|코드|파이썬|python)/i.test(prompt);
+  const hasDetail  = /(조건|경우|형식|형태|출력|반환|예시|예제|범위|단계)/i.test(prompt);
+  const hasContext = /(사용해서|활용해서|이용해서|포함해서|포함하여)/i.test(prompt);
+  let s = 20;
+  if (len > 15)  s += 10;
+  if (len > 40)  s += 10;
+  if (len > 80)  s += 8;
+  if (len > 130) s += 7;
+  if (hasCode)    s += 15;
+  if (hasDetail)  s += 12;
+  if (hasContext) s += 8;
+  s = Math.min(96, Math.max(18, s));
+  const level = s >= 85 ? '매우 우수' : s >= 65 ? '우수' : s >= 45 ? '보통' : '미흡';
+  const comments = {
+    '매우 우수': '훌륭해요! 조건과 출력 형식을 명확하게 명시한 전문적인 프롬프트입니다. 이 수준을 유지해 보세요!',
+    '우수':      '좋은 프롬프트입니다! 조건이나 예시를 조금 더 추가하면 더욱 완벽해질 거예요.',
+    '보통':      '기본적인 질문은 담겨 있어요. 조건·출력 형식·예시를 추가해 보세요!',
+    '미흡':      '질문이 너무 짧거나 광범위해요. 학습 주제와 연결하여 더 구체적으로 써 보세요!'
+  };
+  const tags = [];
+  if (len < 20)    tags.push('너무 짧음');
+  else if (len > 100) tags.push('상세한 설명');
+  if (hasCode)    tags.push('코드 관련');
+  if (hasDetail)  tags.push('조건 명시');
+  if (hasContext) tags.push('함수 활용');
+  if (!tags.length) tags.push('기초 단계');
+  const b = Math.round(s * 0.9);
+  const r = () => Math.round(Math.random() * 10);
+  return {
+    score: s, level, comment: comments[level], tags, src: 'local',
+    strengths: {
+      명확성:  Math.min(100, b + r()),
+      구체성:  Math.min(100, b - 4 + r()),
+      주제적합:Math.min(100, b + 6),
+      창의성:  Math.min(100, b - 8 + r()),
+      논리성:  Math.min(100, b + r())
+    }
+  };
+}
+
+/* ════════════════════════════════════════════════════════
+   Claude AI 분석 (실패 시 autoScore로 자동 폴백)
+════════════════════════════════════════════════════════ */
+async function getAIFeedback(prompt, topic) {
+  const hasKey = API_KEY && API_KEY.trim() && API_KEY !== 'YOUR_API_KEY_HERE';
+
+  if (!hasKey) {
+    return { ...autoScore(prompt, topic), warn: null };
+  }
+
+  const sys = `당신은 중학교 정보 교과 수업에서 학생의 AI 프롬프트를 평가하는 교육 전문가입니다.
+학습 주제: "${topic}"
+반드시 순수 JSON만 반환하세요 (마크다운, 백틱, 추가 설명 전혀 없이):
+{"score":숫자,"level":"매우 우수|우수|보통|미흡","comment":"학생에게 친근한 피드백 2-3문장","tags":["태그1","태그2"],"strengths":{"명확성":숫자,"구체성":숫자,"주제적합":숫자,"창의성":숫자,"논리성":숫자}}`;
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': API_KEY,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 700,
+        system: sys,
+        messages: [{ role: 'user', content: `학생 프롬프트: "${prompt}"` }]
+      })
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      const fb = autoScore(prompt, topic);
+      fb.warn = `API 오류(${res.status}) — 자동 채점으로 대체`;
+      return fb;
+    }
+
+    const data = await res.json();
+    const raw = (data.content || []).map(c => c.text || '').join('').trim();
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('JSON 없음');
+    const parsed = JSON.parse(match[0]);
+    if (typeof parsed.score !== 'number' || !parsed.level || !parsed.comment || !parsed.strengths)
+      throw new Error('필드 누락');
+    return { ...parsed, src: 'ai', warn: null };
+
+  } catch (e) {
+    const fb = autoScore(prompt, topic);
+    fb.warn = e.name === 'AbortError'
+      ? '응답 시간 초과 — 자동 채점으로 대체'
+      : '네트워크 오류 — 자동 채점으로 대체';
+    return fb;
+  }
+}
+
+/* ════════════════════════════════════════════════════════
+   상수
+════════════════════════════════════════════════════════ */
+const RKEYS = ['명확성', '구체성', '주제적합', '창의성', '논리성'];
+const LV_STYLE = {
+  '매우 우수': { bg: '#d1fae5', color: '#065f46' },
+  '우수':      { bg: '#e0e7ff', color: '#3730a3' },
+  '보통':      { bg: '#fef3c7', color: '#92400e' },
+  '미흡':      { bg: '#fee2e2', color: '#991b1b' }
+};
+
+/* ════════════════════════════════════════════════════════
+   공통 UI
+════════════════════════════════════════════════════════ */
+function Radar({ data = {}, size = 170, color = '#6366f1' }) {
+  const cx = size / 2, cy = size / 2, r = size * 0.35, n = RKEYS.length;
+  const ang = i => Math.PI * 2 * i / n - Math.PI / 2;
+  const grid = [.25, .5, .75, 1].map(l =>
+    RKEYS.map((_, i) => { const a = ang(i); return `${cx + r * l * Math.cos(a)},${cy + r * l * Math.sin(a)}`; }).join(' ')
+  );
+  const pts = RKEYS.map((k, i) => {
+    const v = Math.min(1, (data[k] || 0) / 100), a = ang(i);
+    return `${cx + r * v * Math.cos(a)},${cy + r * v * Math.sin(a)}`;
+  }).join(' ');
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+      {grid.map((p, i) => <polygon key={i} points={p} fill="none" stroke="#ddd6fe" strokeWidth="1"/>)}
+      {RKEYS.map((_, i) => { const a = ang(i); return <line key={i} x1={cx} y1={cy} x2={cx+r*Math.cos(a)} y2={cy+r*Math.sin(a)} stroke="#ddd6fe" strokeWidth="1"/>; })}
+      <polygon points={pts} fill={color} fillOpacity=".2" stroke={color} strokeWidth="2"/>
+      {RKEYS.map((k, i) => {
+        const a = ang(i), lx = cx + (r + 20) * Math.cos(a), ly = cy + (r + 20) * Math.sin(a);
+        return <text key={k} x={lx} y={ly+4} textAnchor="middle" fontSize="9" fill="#5b21b6" fontWeight="600" fontFamily="system-ui">{k}</text>;
+      })}
+    </svg>
+  );
+}
+
+function ScoreBar({ score = 0 }) {
+  const c = score >= 85 ? '#10b981' : score >= 65 ? '#6366f1' : score >= 45 ? '#f59e0b' : '#ef4444';
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+      <div style={{ flex:1, background:'#ede9fe', borderRadius:99, height:8 }}>
+        <div style={{ width:`${score}%`, background:c, height:8, borderRadius:99, transition:'width .5s ease' }}/>
+      </div>
+      <span style={{ fontSize:14, fontWeight:800, color:'#4c1d95', width:32, textAlign:'right' }}>{score}</span>
+    </div>
+  );
+}
+
+function LvTag({ level }) {
+  const s = LV_STYLE[level] || { bg:'#f3f4f6', color:'#374151' };
+  return <span style={{ background:s.bg, color:s.color, borderRadius:99, padding:'2px 10px', fontSize:11, fontWeight:700 }}>{level}</span>;
+}
+
+function SmallTag({ children }) {
+  return <span style={{ background:'#ede9fe', color:'#5b21b6', borderRadius:99, padding:'2px 8px', fontSize:10, fontWeight:600 }}>{children}</span>;
+}
+
+/* ════════════════════════════════════════════════════════
+   누적 기록 모달
+════════════════════════════════════════════════════════ */
+function CumModal({ skey, label, onClose }) {
+  const [recs, setRecs] = useState(() => DB.byKey(skey));
+  useEffect(() => DB.sub(all => setRecs(all.filter(r => r.skey === skey))), [skey]);
+
+  const avg = {};
+  if (recs.length > 0) {
+    const fs = ['s1','s2','s3','s4','s5'];
+    RKEYS.forEach((k, i) => { avg[k] = Math.round(recs.reduce((s, r) => s + (r[fs[i]] || 0), 0) / recs.length); });
+  }
+  const avgScore = recs.length > 0 ? Math.round(recs.reduce((s, r) => s + (r.score || 0), 0) / recs.length) : 0;
+
+  return (
+    <div onClick={e => e.target === e.currentTarget && onClose()}
+      style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.55)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }}>
+      <div className="fi" style={{ background:'#fff', borderRadius:24, width:'100%', maxWidth:620, maxHeight:'90vh', overflowY:'auto', boxShadow:'0 20px 60px rgba(0,0,0,.25)' }}>
+        {/* 헤더 */}
+        <div style={{ background:'linear-gradient(135deg,#4f46e5,#7c3aed)', borderRadius:'24px 24px 0 0', padding:'18px 22px', position:'sticky', top:0, zIndex:1 }}>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+            <div>
+              <div style={{ color:'#fff', fontWeight:800, fontSize:15 }}>📊 나의 성장 기록</div>
+              <div style={{ color:'#c4b5fd', fontSize:11, marginTop:2 }}>{recs.length}회차 누적 · 평균 {avgScore}점</div>
+            </div>
+            <div style={{ display:'flex', gap:8 }}>
+              {recs.length > 0 && (
+                <button onClick={() => exportCSV(recs, `${label}_기록.csv`)}
+                  style={{ background:'rgba(255,255,255,.2)', color:'#fff', border:'none', borderRadius:10, padding:'6px 14px', fontSize:12, fontWeight:700, cursor:'pointer' }}>
+                  📥 CSV 다운로드
+                </button>
+              )}
+              <button onClick={onClose}
+                style={{ background:'rgba(255,255,255,.15)', color:'#fff', border:'none', borderRadius:10, width:32, height:32, fontSize:18, cursor:'pointer' }}>×</button>
+            </div>
+          </div>
+        </div>
+        {/* 본문 */}
+        <div style={{ padding:22 }}>
+          {recs.length === 0 ? (
+            <div style={{ textAlign:'center', padding:'60px 0' }}>
+              <div style={{ fontSize:48, marginBottom:12 }}>📝</div>
+              <div style={{ fontWeight:700, color:'#6b7280' }}>아직 기록이 없어요</div>
+              <div style={{ fontSize:12, color:'#9ca3af', marginTop:4 }}>프롬프트를 작성하고 제출해 보세요!</div>
+            </div>
+          ) : (
+            <>
+              <div style={{ display:'flex', justifyContent:'center', marginBottom:20 }}>
+                <div style={{ textAlign:'center' }}>
+                  <div style={{ fontSize:12, color:'#6b7280', marginBottom:6, fontWeight:600 }}>전체 역량 종합</div>
+                  <Radar data={avg} size={180} color="#6366f1"/>
+                  <div style={{ display:'flex', flexWrap:'wrap', gap:4, justifyContent:'center', marginTop:6 }}>
+                    {RKEYS.map(k => <span key={k} style={{ fontSize:10, background:'#ede9fe', color:'#5b21b6', padding:'2px 8px', borderRadius:99, fontWeight:600 }}>{k}: {avg[k]}</span>)}
+                  </div>
+                </div>
+              </div>
+              {recs.map((rec, i) => (
+                <div key={i} style={{ display:'flex', gap:10, marginBottom:14 }}>
+                  <div style={{ display:'flex', flexDirection:'column', alignItems:'center', flexShrink:0 }}>
+                    <div style={{ width:26, height:26, background:'linear-gradient(135deg,#6366f1,#8b5cf6)', borderRadius:'50%', display:'flex', alignItems:'center', justifyContent:'center', color:'#fff', fontSize:11, fontWeight:800 }}>{rec.session}</div>
+                    {i < recs.length - 1 && <div style={{ width:2, flex:1, background:'#ddd6fe', marginTop:4, minHeight:16 }}/>}
+                  </div>
+                  <div style={{ flex:1, background:'#faf5ff', borderRadius:14, padding:'12px 14px', border:'1px solid #ede9fe' }}>
+                    <div style={{ display:'flex', justifyContent:'space-between', marginBottom:6 }}>
+                      <span style={{ fontWeight:700, fontSize:13, color:'#3730a3' }}>{rec.topic}</span>
+                      <span style={{ fontSize:11, color:'#9ca3af' }}>{rec.date}</span>
+                    </div>
+                    <div style={{ background:'#fff', borderRadius:8, padding:'8px 10px', marginBottom:6, fontSize:12, color:'#374151', border:'1px solid #ede9fe', lineHeight:1.5 }}>
+                      "{rec.prompt}"
+                    </div>
+                    <div style={{ display:'flex', gap:5, marginBottom:6, flexWrap:'wrap' }}>
+                      <LvTag level={rec.level}/>
+                      {(rec.tags||[]).map(t => <SmallTag key={t}>{t}</SmallTag>)}
+                      <span style={{ fontSize:10, background:rec.src==='ai'?'#d1fae5':'#f3f4f6', color:rec.src==='ai'?'#065f46':'#6b7280', borderRadius:99, padding:'2px 8px', fontWeight:600 }}>
+                        {rec.src==='ai'?'🤖 Claude AI':'⚙️ 자동채점'}
+                      </span>
+                    </div>
+                    <ScoreBar score={rec.score||0}/>
+                    <div style={{ fontSize:11, color:'#4b5563', marginTop:6, lineHeight:1.6, background:'#f0f0ff', borderRadius:8, padding:'7px 10px' }}>
+                      💬 {rec.comment}
+                    </div>
+                    <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:6, marginTop:6 }}>
+                      <div style={{ background:'#eff6ff', borderRadius:8, padding:'7px 10px' }}>
+                        <div style={{ fontSize:9, color:'#2563eb', fontWeight:700, marginBottom:3 }}>💻 프로그래밍 성장</div>
+                        <div style={{ fontSize:11, color:'#374151' }}>{rec.ref1}</div>
+                      </div>
+                      <div style={{ background:'#f0fdf4', borderRadius:8, padding:'7px 10px' }}>
+                        <div style={{ fontSize:9, color:'#16a34a', fontWeight:700, marginBottom:3 }}>🤝 협업 성찰</div>
+                        <div style={{ fontSize:11, color:'#374151' }}>{rec.ref2}</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   로그인 화면 (2단 레이아웃)
+════════════════════════════════════════════════════════ */
+function LoginScreen({ onStudentLogin, onTeacherClick }) {
+  const [grade, setGrade] = useState('');
+  const [cls,   setCls]   = useState('');
+  const [num,   setNum]   = useState('');
+  const [name,  setName]  = useState('');
+  const [err,   setErr]   = useState('');
+
+  const steps = [
+    { icon:'✍️', title:'프롬프트 작성',   desc:'AI에게 명령할 내용을 구체적으로 작성해요' },
+    { icon:'🤖', title:'Claude AI 피드백', desc:'작성한 프롬프트를 Claude AI가 분석해줘요' },
+    { icon:'📊', title:'역량 시각화',      desc:'5가지 역량을 레이더 차트로 확인해요' },
+    { icon:'🤝', title:'협업 성찰',        desc:'짝프로그래밍 경험을 기록하고 성장해요' },
+    { icon:'📈', title:'누적 성장',        desc:'매 차시 기록이 쌓여 성장을 확인해요' },
+    { icon:'📥', title:'CSV 내보내기',     desc:'구글 시트에서 바로 열 수 있어요' },
+  ];
+  const cautions = [
+    { icon:'⚠️', title:'허위 정보 주의',  desc:'AI는 틀린 정보도 자신있게 말해요. 출처를 확인하세요!' },
+    { icon:'🔒', title:'개인정보 보호',    desc:'AI에게 이름·주소·연락처를 입력하지 마세요.' },
+    { icon:'🧠', title:'비판적 사고',      desc:'AI 답변을 복붙하지 말고 직접 이해하고 수정하세요.' },
+    { icon:'📝', title:'저작권 인식',      desc:'AI 생성 내용도 출처를 밝히고 수정해서 활용하세요.' },
+    { icon:'🤝', title:'도구로 활용',      desc:'AI는 조수예요. 핵심 사고는 여러분이 직접 해야 해요.' },
+    { icon:'✅', title:'검증 습관',        desc:'AI 결과물은 반드시 검토하고 오류를 확인하세요.' },
+  ];
+
+  const go = () => {
+    if (!grade || !cls || !num || !name.trim()) { setErr('모든 정보를 입력해 주세요.'); return; }
+    onStudentLogin({ grade, cls, num, name: name.trim() });
+  };
+  const inp = { width:'100%', border:'1.5px solid #ddd6fe', borderRadius:12, padding:'9px 12px', fontSize:13, background:'#faf5ff', outline:'none' };
+
+  return (
+    <div style={{ minHeight:'100vh', background:'linear-gradient(135deg,#f5f3ff,#ede9fe 40%,#e0f2fe)', display:'flex', flexDirection:'column' }}>
+      {/* 상단 로고 */}
+      <div style={{ padding:'18px 32px', display:'flex', alignItems:'center', gap:12 }}>
+        <div style={{ width:40, height:40, background:'linear-gradient(135deg,#6366f1,#8b5cf6)', borderRadius:12, display:'flex', alignItems:'center', justifyContent:'center', fontSize:20 }}>🧠</div>
+        <div>
+          <div style={{ fontWeight:800, fontSize:18, color:'#3730a3' }}>AI 사고 기록장</div>
+          <div style={{ fontSize:11, color:'#7c3aed' }}>AI 비판적 사고 교육 플랫폼</div>
+        </div>
+      </div>
+
+      {/* 2단 본문 */}
+      <div style={{ flex:1, display:'grid', gridTemplateColumns:'1fr 1fr', gap:24, maxWidth:1060, margin:'0 auto', width:'100%', padding:'0 28px 48px', alignItems:'start' }}>
+
+        {/* ── 왼쪽: 앱 소개 ── */}
+        <div>
+          {/* 히어로 */}
+          <div style={{ background:'linear-gradient(135deg,#4f46e5,#7c3aed)', borderRadius:22, padding:'26px', marginBottom:18, color:'#fff', position:'relative', overflow:'hidden' }}>
+            <div style={{ position:'absolute', right:-20, top:-20, width:120, height:120, background:'rgba(255,255,255,.07)', borderRadius:'50%' }}/>
+            <div style={{ position:'absolute', right:18, bottom:-28, width:90, height:90, background:'rgba(255,255,255,.05)', borderRadius:'50%' }}/>
+            <div style={{ fontSize:11, fontWeight:700, background:'rgba(255,255,255,.15)', display:'inline-block', padding:'3px 12px', borderRadius:99, marginBottom:12 }}>중학교 정보 교과 연계</div>
+            <h2 style={{ fontSize:21, fontWeight:800, margin:'0 0 8px', lineHeight:1.3 }}>생성형 AI를 활용한<br/>비판적 사고력 향상</h2>
+            <p style={{ fontSize:12, opacity:.85, margin:0, lineHeight:1.7 }}>프롬프트 작성 → Claude AI 분석 → 협업 성찰의<br/>반복 사이클로 AI 리터러시를 키워요</p>
+          </div>
+
+          {/* 사용 단계 */}
+          <div style={{ marginBottom:18 }}>
+            <div style={{ fontSize:12, fontWeight:700, color:'#4c1d95', marginBottom:10 }}>📌 이렇게 사용해요</div>
+            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}>
+              {steps.map((s, i) => (
+                <div key={i} style={{ background:'#fff', borderRadius:14, padding:'11px', border:'1.5px solid #ede9fe', display:'flex', gap:8, alignItems:'flex-start' }}>
+                  <div style={{ width:30, height:30, background:'linear-gradient(135deg,#ede9fe,#ddd6fe)', borderRadius:8, display:'flex', alignItems:'center', justifyContent:'center', fontSize:15, flexShrink:0 }}>{s.icon}</div>
+                  <div>
+                    <div style={{ fontSize:11, fontWeight:700, color:'#3730a3', marginBottom:2 }}>{s.title}</div>
+                    <div style={{ fontSize:10.5, color:'#6b7280', lineHeight:1.5 }}>{s.desc}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 레이더 미리보기 */}
+          <div style={{ background:'#fff', borderRadius:18, padding:'14px 16px', border:'1.5px solid #ede9fe', display:'flex', alignItems:'center', gap:14 }}>
+            <Radar data={{ 명확성:78, 구체성:65, 주제적합:85, 창의성:60, 논리성:72 }} size={120} color="#6366f1"/>
+            <div>
+              <div style={{ fontSize:11, fontWeight:700, color:'#4c1d95', marginBottom:6 }}>📊 5가지 역량을 측정해요</div>
+              {['명확성 — 질문이 얼마나 명확한지','구체성 — 조건과 세부사항의 수준','주제적합 — 학습 주제와의 연관성','창의성 — 새로운 관점의 접근 여부','논리성 — 논리적 구조와 흐름'].map((t, i) => (
+                <div key={i} style={{ fontSize:10.5, color:'#6b7280', marginBottom:3, display:'flex', alignItems:'center', gap:5 }}>
+                  <span style={{ width:5, height:5, background:'#6366f1', borderRadius:'50%', display:'inline-block', flexShrink:0 }}/>{t}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* ── 오른쪽: 주의사항 + 로그인 ── */}
+        <div>
+          {/* 주의사항 */}
+          <div style={{ background:'#fff', borderRadius:18, padding:'18px', marginBottom:14, border:'1.5px solid #fde68a' }}>
+            <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:12 }}>
+              <span style={{ fontSize:18 }}>⚡</span>
+              <span style={{ fontSize:13, fontWeight:800, color:'#92400e' }}>생성형 AI 사용 전 꼭 읽어요!</span>
+            </div>
+            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:7 }}>
+              {cautions.map((c, i) => (
+                <div key={i} style={{ background:'#fffbeb', borderRadius:10, padding:'9px 10px', border:'1px solid #fde68a' }}>
+                  <div style={{ fontSize:13, marginBottom:3 }}>{c.icon}</div>
+                  <div style={{ fontSize:10.5, fontWeight:700, color:'#92400e', marginBottom:2 }}>{c.title}</div>
+                  <div style={{ fontSize:10, color:'#78716c', lineHeight:1.5 }}>{c.desc}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 로그인 카드 */}
+          <div style={{ background:'#fff', borderRadius:18, padding:'22px', border:'1.5px solid #ede9fe', boxShadow:'0 4px 24px rgba(99,102,241,.1)' }}>
+            <div style={{ textAlign:'center', marginBottom:18 }}>
+              <div style={{ fontSize:26, marginBottom:4 }}>👤</div>
+              <div style={{ fontSize:15, fontWeight:800, color:'#3730a3' }}>학생 로그인</div>
+              <div style={{ fontSize:11, color:'#7c3aed', marginTop:2 }}>정보를 입력하고 학습을 시작해요</div>
+            </div>
+            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:9, marginBottom:12 }}>
+              <div>
+                <label style={{ fontSize:11, color:'#6b7280', fontWeight:600, display:'block', marginBottom:4 }}>학년</label>
+                <select style={inp} value={grade} onChange={e => setGrade(e.target.value)}>
+                  <option value="">선택</option>
+                  {[1,2,3].map(g => <option key={g} value={g}>{g}학년</option>)}
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize:11, color:'#6b7280', fontWeight:600, display:'block', marginBottom:4 }}>반</label>
+                <select style={inp} value={cls} onChange={e => setCls(e.target.value)}>
+                  <option value="">선택</option>
+                  {Array.from({length:16},(_,i)=>i+1).map(c => <option key={c} value={c}>{c}반</option>)}
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize:11, color:'#6b7280', fontWeight:600, display:'block', marginBottom:4 }}>번호</label>
+                <select style={inp} value={num} onChange={e => setNum(e.target.value)}>
+                  <option value="">선택</option>
+                  {Array.from({length:30},(_,i)=>i+1).map(n => <option key={n} value={n}>{n}번</option>)}
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize:11, color:'#6b7280', fontWeight:600, display:'block', marginBottom:4 }}>이름</label>
+                <input style={inp} placeholder="이름 입력" value={name} onChange={e => setName(e.target.value)} onKeyDown={e => e.key==='Enter' && go()}/>
+              </div>
+            </div>
+            {err && <div style={{ background:'#fef2f2', border:'1px solid #fecaca', borderRadius:10, padding:'8px 12px', fontSize:12, color:'#dc2626', marginBottom:10 }}>{err}</div>}
+            <button onClick={go}
+              style={{ width:'100%', padding:'13px', background:'linear-gradient(135deg,#6366f1,#8b5cf6)', color:'#fff', border:'none', borderRadius:13, fontSize:15, fontWeight:800, cursor:'pointer', marginBottom:12 }}>
+              🚀 학습 시작하기
+            </button>
+            {/* 교사 대시보드 버튼 — onTeacherClick 직접 호출 */}
+            <button onClick={onTeacherClick}
+              style={{ width:'100%', padding:'11px', background:'linear-gradient(135deg,#1e293b,#334155)', color:'#fff', border:'none', borderRadius:13, fontSize:13, fontWeight:700, cursor:'pointer' }}>
+              🏫 교사 대시보드 로그인
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   학생 화면
+════════════════════════════════════════════════════════ */
+function StudentView({ user, topics, onTeacherClick, onLogout }) {
+  const [topicId, setTopicId] = useState('');
+  const [prompt,  setPrompt]  = useState('');
+  const [r1,      setR1]      = useState('');
+  const [r2,      setR2]      = useState('');
+  const [fb,      setFb]      = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [showCum, setShowCum] = useState(false);
+  const [saved,   setSaved]   = useState(false);
+  const [myCount, setMyCount] = useState(0);
+
+  const skey = `${user.grade}-${user.cls}-${user.num}-${user.name}`;
+  const selTopic = topics.find(t => t.id === Number(topicId));
+
+  useEffect(() => {
+    setMyCount(DB.byKey(skey).length);
+    return DB.sub(all => setMyCount(all.filter(r => r.skey === skey).length));
+  }, [skey]);
+
+  const analyze = async () => {
+    if (!prompt.trim() || !selTopic) return;
+    setLoading(true); setFb(null);
+    const result = await getAIFeedback(prompt, selTopic.name);
+    setFb(result);
+    setLoading(false);
+  };
+
+  const save = () => {
+    if (!fb || !r1.trim() || !r2.trim()) return;
+    const n = DB.byKey(skey).length + 1;
+    DB.push({
+      skey, grade:user.grade, cls:user.cls, num:user.num, name:user.name,
+      session:n, date:new Date().toISOString().slice(0,10),
+      topic:selTopic?.name||'', prompt,
+      score:fb.score, level:fb.level, comment:fb.comment, tags:fb.tags||[], src:fb.src||'local',
+      s1:fb.strengths?.명확성||0, s2:fb.strengths?.구체성||0,
+      s3:fb.strengths?.주제적합||0, s4:fb.strengths?.창의성||0, s5:fb.strengths?.논리성||0,
+      ref1:r1, ref2:r2
+    });
+const SHEET_URL = 'https://script.google.com/macros/s/AKfycbz3_i3SPS3XWtRFy7Sf9nI0_1COZZp05HK4Sbvo8sSpirLMihBQ7pOD5F3rfWtT841S/exec';
+fetch(SHEET_URL, {
+  method: 'POST',
+  body: JSON.stringify({
+    grade: user.grade, cls: user.cls, num: user.num, name: user.name,
+    session: n, date: new Date().toISOString().slice(0,10),
+    topic: selTopic?.name || '', prompt,
+    score: fb.score, level: fb.level, comment: fb.comment,
+    s1: fb.strengths?.명확성||0, s2: fb.strengths?.구체성||0,
+    s3: fb.strengths?.주제적합||0, s4: fb.strengths?.창의성||0,
+    s5: fb.strengths?.논리성||0,
+    ref1: r1, ref2: r2
+  })
+});
+    setSaved(true);
+    setTimeout(() => {
+      setSaved(false); setFb(null); setPrompt(''); setR1(''); setR2(''); setTopicId('');
+    }, 2500);
+  };
+
+  const card = { background:'#fff', borderRadius:18, padding:'18px 20px', marginBottom:14, border:'1.5px solid #ede9fe', boxShadow:'0 2px 10px rgba(99,102,241,.05)' };
+  const inp  = { width:'100%', border:'1.5px solid #ddd6fe', borderRadius:12, padding:'9px 12px', fontSize:13, background:'#faf5ff', outline:'none' };
+  const ta   = { ...inp, resize:'none' };
+
+  return (
+    <div style={{ minHeight:'100vh', background:'linear-gradient(135deg,#f5f3ff,#ede9fe 40%,#e0f2fe)' }}>
+      {/* 상단바 */}
+      <div style={{ background:'rgba(255,255,255,.92)', backdropFilter:'blur(12px)', borderBottom:'1px solid #ede9fe', padding:'11px 22px', display:'flex', alignItems:'center', justifyContent:'space-between', position:'sticky', top:0, zIndex:30 }}>
+        <div style={{ display:'flex', alignItems:'center', gap:10 }}>
+          <span style={{ fontSize:22 }}>🧠</span>
+          <span style={{ fontWeight:800, fontSize:15, color:'#3730a3' }}>AI 사고 기록장</span>
+        </div>
+        <div style={{ display:'flex', alignItems:'center', gap:10 }}>
+          <span style={{ background:'#ede9fe', borderRadius:99, padding:'4px 13px', fontSize:12, fontWeight:700, color:'#5b21b6' }}>
+            {user.grade}학년 {user.cls}반 {user.num}번 {user.name}
+          </span>
+          <span style={{ background: API_KEY && API_KEY !== 'YOUR_API_KEY_HERE' ? '#d1fae5':'#fef3c7',
+                         color:      API_KEY && API_KEY !== 'YOUR_API_KEY_HERE' ? '#065f46':'#92400e',
+                         fontSize:10, fontWeight:700, padding:'3px 9px', borderRadius:99 }}>
+            {API_KEY && API_KEY !== 'YOUR_API_KEY_HERE' ? '🟢 Claude AI':'🟡 자동채점'}
+          </span>
+          <button onClick={onLogout}
+            style={{ fontSize:11, color:'#6b7280', background:'none', border:'1px solid #e5e7eb', borderRadius:8, padding:'4px 10px', cursor:'pointer' }}>
+            로그아웃
+          </button>
+        </div>
+      </div>
+
+      <div style={{ maxWidth:700, margin:'0 auto', padding:'22px 16px 110px' }}>
+        {/* 누적 기록 버튼 */}
+        <button onClick={() => setShowCum(true)}
+          style={{ width:'100%', marginBottom:14, padding:'13px', background:'linear-gradient(135deg,#4f46e5,#7c3aed)', color:'#fff', border:'none', borderRadius:16, fontSize:14, fontWeight:800, cursor:'pointer', display:'flex', alignItems:'center', justifyContent:'center', gap:8 }}>
+          📊 나의 누적 기록 보기
+          <span style={{ background:'rgba(255,255,255,.22)', borderRadius:99, padding:'2px 10px', fontSize:12 }}>{myCount}회차</span>
+        </button>
+
+        {/* 주제 */}
+        <div style={card}>
+          <div style={{ fontWeight:700, fontSize:13, color:'#3730a3', marginBottom:10 }}>📚 학습 주제 선택</div>
+          <select style={inp} value={topicId} onChange={e => setTopicId(e.target.value)}>
+            <option value="">주제를 선택하세요</option>
+            {topics.map(t => <option key={t.id} value={t.id}>{t.badge} {t.name}</option>)}
+          </select>
+        </div>
+
+        {/* 프롬프트 */}
+        <div style={card}>
+          <div style={{ fontWeight:700, fontSize:13, color:'#3730a3', marginBottom:4 }}>💬 명령 프롬프트 작성</div>
+          <div style={{ fontSize:11, color:'#9ca3af', marginBottom:10 }}>AI에게 내릴 명령을 구체적이고 명확하게 작성해 보세요</div>
+          <textarea style={{ ...ta, minHeight:95 }} rows={4}
+            placeholder="예: 파이썬으로 1부터 100까지 홀수만 출력하는 코드를 range() 함수의 step 파라미터를 활용해서 만들어줘. 결과는 한 줄에 하나씩 출력해줘."
+            value={prompt} onChange={e => setPrompt(e.target.value)}/>
+          <button onClick={analyze} disabled={!prompt.trim() || !selTopic || loading}
+            style={{ marginTop:10, width:'100%', padding:'12px',
+              background:(!prompt.trim()||!selTopic||loading) ? '#e5e7eb' : 'linear-gradient(135deg,#6366f1,#8b5cf6)',
+              color:(!prompt.trim()||!selTopic||loading) ? '#9ca3af' : '#fff',
+              border:'none', borderRadius:13, fontSize:14, fontWeight:800,
+              cursor:(!prompt.trim()||!selTopic||loading)?'not-allowed':'pointer', transition:'all .2s' }}>
+            {loading ? '🔍 분석 중이에요…' : '🤖 AI 피드백 받기'}
+          </button>
+          {!selTopic && prompt.trim() && <p style={{ fontSize:11, color:'#f59e0b', marginTop:6, textAlign:'center' }}>학습 주제를 먼저 선택해 주세요</p>}
+        </div>
+
+        {/* 피드백 결과 */}
+        {fb && (
+          <div className="fi" style={{ ...card, border:'1.5px solid #c4b5fd' }}>
+            <div style={{ fontWeight:700, fontSize:13, color:'#3730a3', marginBottom:12 }}>🎯 AI 피드백 결과</div>
+            {fb.warn && (
+              <div style={{ background:'#fef3c7', border:'1px solid #fde68a', borderRadius:10, padding:'8px 12px', marginBottom:10, fontSize:11, color:'#92400e', display:'flex', gap:6 }}>
+                <span>⚠️</span><span>{fb.warn}</span>
+              </div>
+            )}
+            {!fb.warn && fb.src === 'local' && (
+              <div style={{ background:'#eff6ff', border:'1px solid #bfdbfe', borderRadius:10, padding:'8px 12px', marginBottom:10, fontSize:11, color:'#1d4ed8', display:'flex', gap:6 }}>
+                <span>📊</span><span>자동 채점 시스템으로 분석했어요. API 키를 설정하면 Claude AI의 상세 피드백을 받을 수 있어요.</span>
+              </div>
+            )}
+            <div style={{ display:'flex', gap:14, alignItems:'flex-start', marginBottom:12 }}>
+              <div style={{ flex:1 }}>
+                <div style={{ display:'flex', gap:6, flexWrap:'wrap', marginBottom:10 }}>
+                  <LvTag level={fb.level}/>
+                  {(fb.tags||[]).map(t => <SmallTag key={t}>{t}</SmallTag>)}
+                </div>
+                <ScoreBar score={fb.score}/>
+                <div style={{ textAlign:'center', marginTop:8 }}>
+                  <span style={{ fontSize:44, fontWeight:800, color:(LV_STYLE[fb.level]||{}).color||'#6366f1' }}>{fb.score}</span>
+                  <span style={{ fontSize:13, color:'#9ca3af' }}>/100</span>
+                </div>
+              </div>
+              <Radar data={fb.strengths||{}} size={135} color={(LV_STYLE[fb.level]||{}).color||'#6366f1'}/>
+            </div>
+            <div style={{ background:'linear-gradient(135deg,#f0f0ff,#f5f3ff)', borderRadius:12, padding:'12px 14px', marginBottom:10 }}>
+              <div style={{ fontSize:10, color:'#7c3aed', fontWeight:700, marginBottom:5 }}>💬 피드백</div>
+              <div style={{ fontSize:13, color:'#374151', lineHeight:1.8 }}>{fb.comment}</div>
+            </div>
+            <div style={{ display:'grid', gridTemplateColumns:'repeat(5,1fr)', gap:5 }}>
+              {RKEYS.map((k, i) => {
+                const vals = [fb.strengths?.명확성, fb.strengths?.구체성, fb.strengths?.주제적합, fb.strengths?.창의성, fb.strengths?.논리성];
+                return (
+                  <div key={k} style={{ textAlign:'center', background:'#f5f3ff', borderRadius:10, padding:'8px 4px' }}>
+                    <div style={{ fontSize:15, fontWeight:800, color:'#4c1d95' }}>{vals[i]||0}</div>
+                    <div style={{ fontSize:9, color:'#7c3aed', marginTop:2 }}>{k}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 성찰 */}
+        {fb && (
+          <div className="fi" style={{ ...card, border:'1.5px solid #bbf7d0' }}>
+            <div style={{ fontWeight:700, fontSize:13, color:'#065f46', marginBottom:14 }}>📝 산출물 디버깅 시트</div>
+            <div style={{ marginBottom:12 }}>
+              <label style={{ fontSize:11, color:'#2563eb', fontWeight:700, display:'block', marginBottom:5 }}>💻 오늘 활동을 통해 어떤 프로그래밍 기능을 배웠나요?</label>
+              <textarea style={{ ...ta, background:'#eff6ff', border:'1.5px solid #bfdbfe', minHeight:70 }} rows={3}
+                placeholder="배운 기능, 개념, 코드 등을 구체적으로 작성해 보세요" value={r1} onChange={e => setR1(e.target.value)}/>
+            </div>
+            <div style={{ marginBottom:14 }}>
+              <label style={{ fontSize:11, color:'#16a34a', fontWeight:700, display:'block', marginBottom:5 }}>🤝 짝프로그래밍 협업에서 무엇을 배웠나요?</label>
+              <textarea style={{ ...ta, background:'#f0fdf4', border:'1.5px solid #bbf7d0', minHeight:70 }} rows={3}
+                placeholder="짝꿍과의 협업에서 느낀 점, 배운 점을 작성해 보세요" value={r2} onChange={e => setR2(e.target.value)}/>
+            </div>
+            <button onClick={save} disabled={!r1.trim() || !r2.trim() || saved}
+              style={{ width:'100%', padding:'13px',
+                background: saved ? '#10b981' : (!r1.trim()||!r2.trim()) ? '#e5e7eb' : 'linear-gradient(135deg,#10b981,#059669)',
+                color: (!r1.trim()||!r2.trim()) ? '#9ca3af' : '#fff',
+                border:'none', borderRadius:13, fontSize:14, fontWeight:800, cursor:(!r1.trim()||!r2.trim())?'not-allowed':'pointer' }}>
+              {saved ? '✅ 저장 완료! 누적 기록에 추가됐어요 🎉' : '📤 기록 저장하기'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 하단 교사 버튼 */}
+      <div style={{ position:'fixed', bottom:0, left:0, right:0, padding:'12px 16px 16px', background:'linear-gradient(to top,rgba(245,243,255,.98) 70%,transparent)', display:'flex', justifyContent:'center', zIndex:20 }}>
+        <button onClick={onTeacherClick}
+          style={{ background:'linear-gradient(135deg,#1e293b,#334155)', color:'#fff', border:'none', borderRadius:14, padding:'11px 22px', fontSize:13, fontWeight:700, cursor:'pointer' }}>
+          🏫 교사 대시보드 로그인
+        </button>
+      </div>
+
+      {showCum && <CumModal skey={skey} label={`${user.grade}학년${user.cls}반${user.num}번_${user.name}`} onClose={() => setShowCum(false)}/>}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   교사 대시보드
+════════════════════════════════════════════════════════ */
+function TeacherView({ topics, setTopics, onBack }) {
+  const [recs, setRecs]           = useState(() => DB.all());
+  const [filterCls, setFilterCls] = useState('');
+  const [sel, setSel]             = useState(null);
+  const [newTopic, setNewTopic]   = useState({ name:'', badge:'🔵', description:'' });
+  const [showAdd, setShowAdd]     = useState(false);
+
+  useEffect(() => DB.sub(all => {
+    setRecs(all);
+    setSel(prev => prev ? { ...prev, records: all.filter(r => r.skey === prev.skey) } : null);
+  }), []);
+
+  /* 학생별 집계 */
+  const byStudent = {};
+  recs.forEach(r => {
+    if (!byStudent[r.skey]) byStudent[r.skey] = { skey:r.skey, grade:r.grade, cls:r.cls, num:r.num, name:r.name, records:[] };
+    byStudent[r.skey].records.push(r);
+  });
+  const students = Object.values(byStudent)
+    .map(s => ({ ...s, avg: Math.round(s.records.reduce((a, r) => a + (r.score||0), 0) / s.records.length) }))
+    .sort((a, b) => Number(a.grade)-Number(b.grade) || Number(a.cls)-Number(b.cls) || Number(a.num)-Number(b.num));
+
+  const filtered = filterCls ? students.filter(s => String(s.cls) === filterCls) : students;
+  const src = filterCls ? recs.filter(r => String(r.cls) === filterCls) : recs;
+
+  /* 반 전체 역량 평균 */
+  const classAvg = {};
+  if (src.length > 0) {
+    const fs = ['s1','s2','s3','s4','s5'];
+    RKEYS.forEach((k, i) => { classAvg[k] = Math.round(src.reduce((a, r) => a + (r[fs[i]]||0), 0) / src.length); });
+  }
+
+  const sAvg = s => {
+    const a = {}, fs = ['s1','s2','s3','s4','s5'];
+    RKEYS.forEach((k, i) => { a[k] = Math.round(s.records.reduce((x, r) => x + (r[fs[i]]||0), 0) / s.records.length); });
+    return a;
+  };
+
+  const card = { background:'#fff', borderRadius:18, border:'1px solid #e2e8f0', boxShadow:'0 2px 10px rgba(0,0,0,.04)' };
+  const totalAvg = students.length > 0 ? Math.round(students.reduce((a, s) => a + s.avg, 0) / students.length) : 0;
+
+  return (
+    <div style={{ minHeight:'100vh', background:'#f8fafc' }}>
+      {/* 상단바 */}
+      <div style={{ background:'#1e293b', padding:'12px 22px', display:'flex', alignItems:'center', justifyContent:'space-between', position:'sticky', top:0, zIndex:30 }}>
+        <div style={{ display:'flex', alignItems:'center', gap:10 }}>
+          <div style={{ width:30, height:30, background:'linear-gradient(135deg,#6366f1,#8b5cf6)', borderRadius:8, display:'flex', alignItems:'center', justifyContent:'center', color:'#fff', fontWeight:800, fontSize:13 }}>T</div>
+          <div>
+            <div style={{ color:'#fff', fontWeight:700, fontSize:14 }}>교사 대시보드</div>
+            <div style={{ color:'#94a3b8', fontSize:10 }}>AI 비판적 사고 수업 관리 시스템</div>
+          </div>
+        </div>
+        <div style={{ display:'flex', gap:8, alignItems:'center' }}>
+          <span style={{ background:'#10b981', color:'#fff', fontSize:10, fontWeight:700, padding:'3px 10px', borderRadius:99 }}>관리자</span>
+          <button onClick={onBack}
+            style={{ fontSize:11, color:'#94a3b8', background:'rgba(255,255,255,.1)', border:'none', borderRadius:8, padding:'5px 12px', cursor:'pointer' }}>
+            ← 학생 화면
+          </button>
+        </div>
+      </div>
+
+      <div style={{ maxWidth:1100, margin:'0 auto', padding:'22px 18px' }}>
+        {/* 통계 카드 */}
+        <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:10, marginBottom:18 }}>
+          {[
+            { l:'전체 학생', v:`${students.length}명`, c:'#4f46e5' },
+            { l:'전체 제출', v:`${recs.length}건`,     c:'#7c3aed' },
+            { l:'전체 평균', v:`${totalAvg}점`,         c:'#6366f1' },
+            { l:'등록 주제', v:`${topics.length}개`,    c:'#8b5cf6' }
+          ].map((c, i) => (
+            <div key={i} style={{ ...card, padding:'14px 16px' }}>
+              <div style={{ fontSize:10, color:'#6b7280', marginBottom:3 }}>{c.l}</div>
+              <div style={{ fontSize:24, fontWeight:800, color:c.c }}>{c.v}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* CSV 다운로드 바 */}
+        <div style={{ ...card, padding:'13px 18px', marginBottom:18, display:'flex', flexWrap:'wrap', gap:10, alignItems:'center' }}>
+          <div style={{ flex:1, minWidth:0 }}>
+            <div style={{ fontSize:13, fontWeight:700, color:'#1e293b' }}>📥 Google Sheets 내보내기</div>
+            <div style={{ fontSize:11, color:'#6b7280', marginTop:2 }}>Google Sheets → 파일 › 가져오기 › 업로드 › CSV</div>
+          </div>
+          <button onClick={() => exportCSV(recs, '전체_학생_기록.csv')} disabled={recs.length === 0}
+            style={{ background:'#1e293b', color:'#fff', border:'none', borderRadius:10, padding:'9px 16px', fontSize:12, fontWeight:700, cursor:'pointer', opacity:recs.length===0?.4:1, whiteSpace:'nowrap' }}>
+            📥 전체 다운로드
+          </button>
+          {filterCls && (
+            <button onClick={() => exportCSV(recs.filter(r => String(r.cls)===filterCls), `${filterCls}반_기록.csv`)}
+              style={{ background:'#6366f1', color:'#fff', border:'none', borderRadius:10, padding:'9px 16px', fontSize:12, fontWeight:700, cursor:'pointer', whiteSpace:'nowrap' }}>
+              📥 {filterCls}반 다운로드
+            </button>
+          )}
+          {sel && (
+            <button onClick={() => exportCSV(sel.records, `${sel.name}_기록.csv`)}
+              style={{ background:'#7c3aed', color:'#fff', border:'none', borderRadius:10, padding:'9px 16px', fontSize:12, fontWeight:700, cursor:'pointer', whiteSpace:'nowrap' }}>
+              📥 {sel.name} 다운로드
+            </button>
+          )}
+        </div>
+
+        <div style={{ display:'grid', gridTemplateColumns:'2fr 1fr', gap:18 }}>
+          {/* 학생 목록 + 상세 */}
+          <div>
+            <div style={{ ...card, overflow:'hidden', marginBottom:14 }}>
+              <div style={{ padding:'13px 16px', borderBottom:'1px solid #f1f5f9', display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                <div style={{ fontWeight:700, fontSize:13, color:'#1e293b' }}>학생별 누적 기록 ({filtered.length}명)</div>
+                <select style={{ border:'1px solid #e2e8f0', borderRadius:8, padding:'5px 10px', fontSize:12 }}
+                  value={filterCls} onChange={e => { setFilterCls(e.target.value); setSel(null); }}>
+                  <option value="">전체 반</option>
+                  {Array.from({length:16},(_,i)=>i+1).map(c => <option key={c} value={String(c)}>{c}반</option>)}
+                </select>
+              </div>
+              {filtered.length === 0 ? (
+                <div style={{ padding:'48px', textAlign:'center', color:'#94a3b8', fontSize:13 }}>
+                  {recs.length === 0 ? '학생이 기록을 제출하면 여기에 표시돼요' : '해당 반의 기록이 없습니다'}
+                </div>
+              ) : (
+                filtered.map(s => (
+                  <button key={s.skey} onClick={() => setSel(s.skey === sel?.skey ? null : s)}
+                    style={{ width:'100%', padding:'11px 16px', display:'flex', alignItems:'center', gap:10,
+                      background: sel?.skey === s.skey ? '#f5f3ff' : 'transparent',
+                      border:'none', borderBottom:'1px solid #f8fafc', cursor:'pointer', textAlign:'left' }}>
+                    <div style={{ width:34, height:34, background:'linear-gradient(135deg,#ede9fe,#ddd6fe)', borderRadius:'50%', display:'flex', alignItems:'center', justifyContent:'center', color:'#5b21b6', fontWeight:800, fontSize:13, flexShrink:0 }}>
+                      {s.name?.[0]||'?'}
+                    </div>
+                    <div style={{ flex:1, minWidth:0 }}>
+                      <div style={{ fontWeight:700, fontSize:13, color:'#1e293b' }}>{s.name}</div>
+                      <div style={{ fontSize:11, color:'#94a3b8' }}>{s.grade}학년 {s.cls}반 {s.num}번 · {s.records.length}회차</div>
+                    </div>
+                    <div style={{ textAlign:'right', flexShrink:0 }}>
+                      <div style={{ fontWeight:800, fontSize:14, color:'#4f46e5' }}>{s.avg}점</div>
+                      <LvTag level={s.records[s.records.length-1]?.level||'-'}/>
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+
+            {/* 학생 상세 */}
+            {sel && (
+              <div className="fi" style={{ ...card, padding:'18px', border:'1.5px solid #c4b5fd' }}>
+                <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:14 }}>
+                  <div>
+                    <div style={{ fontWeight:800, fontSize:14, color:'#1e293b' }}>{sel.name} 학생 상세</div>
+                    <div style={{ fontSize:11, color:'#94a3b8', marginTop:2 }}>
+                      {sel.grade}학년 {sel.cls}반 {sel.num}번 · {sel.records.length}회차 · 평균 {sel.avg}점
+                    </div>
+                  </div>
+                  <button onClick={() => setSel(null)}
+                    style={{ background:'#f1f5f9', border:'none', borderRadius:8, padding:'6px 10px', fontSize:16, cursor:'pointer', color:'#64748b', lineHeight:1 }}>×</button>
+                </div>
+                <div style={{ display:'flex', justifyContent:'center', marginBottom:14 }}>
+                  <div style={{ textAlign:'center' }}>
+                    <Radar data={sAvg(sel)} size={150} color="#6366f1"/>
+                    <div style={{ display:'flex', gap:4, justifyContent:'center', marginTop:5, flexWrap:'wrap' }}>
+                      {RKEYS.map(k => <span key={k} style={{ fontSize:10, background:'#ede9fe', color:'#5b21b6', padding:'2px 7px', borderRadius:99 }}>{k}:{sAvg(sel)[k]}</span>)}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display:'flex', flexDirection:'column', gap:9 }}>
+                  {sel.records.map((r, i) => (
+                    <div key={i} style={{ background:'#faf5ff', borderRadius:12, padding:'11px 13px', border:'1px solid #ede9fe' }}>
+                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:6 }}>
+                        <span style={{ fontWeight:700, fontSize:12, color:'#3730a3' }}>{r.session}차시 · {r.topic}</span>
+                        <div style={{ display:'flex', gap:5, alignItems:'center' }}>
+                          <span style={{ fontSize:10, color:'#9ca3af' }}>{r.date}</span>
+                          <LvTag level={r.level}/>
+                        </div>
+                      </div>
+                      <div style={{ background:'#fff', borderRadius:7, padding:'7px 9px', marginBottom:6, fontSize:12, color:'#374151', border:'1px solid #ede9fe' }}>
+                        "{r.prompt}"
+                      </div>
+                      <ScoreBar score={r.score||0}/>
+                      <div style={{ fontSize:10.5, color:'#4b5563', marginTop:5, lineHeight:1.6 }}>{r.comment}</div>
+                      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:5, marginTop:6 }}>
+                        <div style={{ background:'#eff6ff', borderRadius:7, padding:'6px 8px' }}>
+                          <div style={{ fontSize:9, color:'#2563eb', fontWeight:700, marginBottom:2 }}>💻 프로그래밍 성장</div>
+                          <div style={{ fontSize:10.5, color:'#374151' }}>{r.ref1}</div>
+                        </div>
+                        <div style={{ background:'#f0fdf4', borderRadius:7, padding:'6px 8px' }}>
+                          <div style={{ fontSize:9, color:'#16a34a', fontWeight:700, marginBottom:2 }}>🤝 협업 성찰</div>
+                          <div style={{ fontSize:10.5, color:'#374151' }}>{r.ref2}</div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 우측 패널 */}
+          <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
+            {/* 역량 레이더 */}
+            <div style={{ ...card, padding:'14px' }}>
+              <div style={{ fontWeight:700, fontSize:12, color:'#1e293b', marginBottom:2 }}>
+                {filterCls ? `${filterCls}반` : '전체'} 역량 분포
+              </div>
+              <div style={{ fontSize:10, color:'#94a3b8', marginBottom:8 }}>{src.length}건 기준</div>
+              <div style={{ display:'flex', justifyContent:'center' }}>
+                <Radar data={classAvg} size={145} color="#6366f1"/>
+              </div>
+              <div style={{ marginTop:8 }}>
+                {RKEYS.map(k => (
+                  <div key={k} style={{ display:'flex', alignItems:'center', gap:7, marginBottom:5 }}>
+                    <span style={{ fontSize:10, color:'#6b7280', width:50, flexShrink:0 }}>{k}</span>
+                    <div style={{ flex:1, background:'#f1f5f9', borderRadius:99, height:5 }}>
+                      <div style={{ width:`${classAvg[k]||0}%`, background:'#6366f1', height:5, borderRadius:99 }}/>
+                    </div>
+                    <span style={{ fontSize:10, fontWeight:700, color:'#4f46e5', width:24, textAlign:'right' }}>{classAvg[k]||0}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 주제 관리 */}
+            <div style={{ ...card, padding:'14px' }}>
+              <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:10 }}>
+                <div style={{ fontWeight:700, fontSize:12, color:'#1e293b' }}>수업 주제 관리</div>
+                <button onClick={() => setShowAdd(!showAdd)}
+                  style={{ background:'#6366f1', color:'#fff', border:'none', borderRadius:7, padding:'4px 10px', fontSize:11, fontWeight:700, cursor:'pointer' }}>
+                  + 추가
+                </button>
+              </div>
+              {showAdd && (
+                <div style={{ background:'#f8fafc', borderRadius:10, padding:'10px', marginBottom:8 }}>
+                  <input style={{ width:'100%', border:'1px solid #e2e8f0', borderRadius:7, padding:'6px 9px', fontSize:12, marginBottom:5, outline:'none' }}
+                    placeholder="주제명" value={newTopic.name} onChange={e => setNewTopic(p => ({ ...p, name:e.target.value }))}/>
+                  <input style={{ width:'100%', border:'1px solid #e2e8f0', borderRadius:7, padding:'6px 9px', fontSize:12, marginBottom:7, outline:'none' }}
+                    placeholder="설명" value={newTopic.description} onChange={e => setNewTopic(p => ({ ...p, description:e.target.value }))}/>
+                  <button onClick={() => {
+                    if (!newTopic.name.trim()) return;
+                    setTopics(p => [...p, { id:Date.now(), ...newTopic }]);
+                    setNewTopic({ name:'', badge:'🔵', description:'' });
+                    setShowAdd(false);
+                  }} style={{ width:'100%', background:'#6366f1', color:'#fff', border:'none', borderRadius:7, padding:'7px', fontSize:12, fontWeight:700, cursor:'pointer' }}>
+                    저장
+                  </button>
+                </div>
+              )}
+              <div style={{ display:'flex', flexDirection:'column', gap:5 }}>
+                {topics.map(t => (
+                  <div key={t.id} style={{ display:'flex', alignItems:'center', gap:7, background:'#f8fafc', borderRadius:9, padding:'7px 9px' }}>
+                    <span style={{ fontSize:13 }}>{t.badge}</span>
+                    <span style={{ flex:1, fontSize:11, fontWeight:600, color:'#374151' }}>{t.name}</span>
+                    <button onClick={() => setTopics(p => p.filter(x => x.id !== t.id))}
+                      style={{ color:'#ef4444', background:'none', border:'none', cursor:'pointer', fontSize:12, fontWeight:700 }}>삭제</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   교사 비밀번호 모달
+════════════════════════════════════════════════════════ */
+function AdminModal({ onOk, onClose }) {
+  const [pw,  setPw]  = useState('');
+  const [err, setErr] = useState(false);
+  const check = () => {
+    if (pw === '12345') { onOk(); }
+    else { setErr(true); setTimeout(() => setErr(false), 1500); }
+  };
+  return (
+    <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.5)', zIndex:300, display:'flex', alignItems:'center', justifyContent:'center' }}>
+      <div className="fi" style={{ background:'#fff', borderRadius:20, padding:'30px', width:310, boxShadow:'0 20px 60px rgba(0,0,0,.2)' }}>
+        <div style={{ textAlign:'center', fontSize:28, marginBottom:8 }}>🏫</div>
+        <div style={{ fontWeight:800, fontSize:15, color:'#1e293b', textAlign:'center', marginBottom:4 }}>교사 대시보드 접속</div>
+        <div style={{ fontSize:11, color:'#94a3b8', textAlign:'center', marginBottom:18 }}>관리자 코드를 입력하세요</div>
+        <input type="password"
+          style={{ width:'100%', border:`1.5px solid ${err?'#ef4444':'#ddd6fe'}`, borderRadius:12, padding:'10px 13px', fontSize:13, background:err?'#fef2f2':'#faf5ff', outline:'none', marginBottom:err?5:13 }}
+          placeholder="••••••" value={pw} onChange={e => setPw(e.target.value)} onKeyDown={e => e.key==='Enter' && check()}/>
+        {err && <div style={{ fontSize:11, color:'#ef4444', marginBottom:10, textAlign:'center' }}>코드가 올바르지 않습니다</div>}
+        <div style={{ display:'flex', gap:8 }}>
+          <button onClick={onClose}
+            style={{ flex:1, padding:'10px', border:'1.5px solid #e5e7eb', borderRadius:12, fontSize:13, color:'#6b7280', background:'#fff', cursor:'pointer', fontWeight:600 }}>취소</button>
+          <button onClick={check}
+            style={{ flex:1, padding:'10px', background:'#1e293b', color:'#fff', border:'none', borderRadius:12, fontSize:13, fontWeight:700, cursor:'pointer' }}>접속</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   기본 주제 목록
+════════════════════════════════════════════════════════ */
+const DEFAULT_TOPICS = [
+  { id:1, name:'변수와 자료형',    badge:'🔵' },
+  { id:2, name:'조건문과 반복문',  badge:'🟢' },
+  { id:3, name:'함수 설계',        badge:'🟡' },
+  { id:4, name:'리스트와 딕셔너리',badge:'🟠' },
+];
+
+/* ════════════════════════════════════════════════════════
+   앱 루트 — 상태 흐름 명확하게 분리
+════════════════════════════════════════════════════════ */
+function App() {
+  // screen: 'login' | 'student' | 'teacher'
+  const [screen,     setScreen]     = useState('login');
+  const [user,       setUser]       = useState(null);
+  const [showAdmin,  setShowAdmin]  = useState(false);
+  const [topics,     setTopics]     = useState(DEFAULT_TOPICS);
+
+  /* 학생 로그인 */
+  const handleStudentLogin = (info) => {
+    setUser(info);
+    setScreen('student');
+  };
+
+  /* 교사 버튼 (어느 화면에서든) */
+  const handleTeacherClick = () => {
+    setShowAdmin(true);
+  };
+
+  /* 교사 비밀번호 확인 성공 */
+  const handleAdminOk = () => {
+    setShowAdmin(false);
+    setScreen('teacher');
+  };
+
+  /* 학생 화면으로 돌아가기 */
+  const handleBack = () => {
+    if (user) setScreen('student');
+    else setScreen('login');
+  };
+
+  /* 로그아웃 */
+  const handleLogout = () => {
+    setUser(null);
+    setScreen('login');
+  };
+
+  return (
+    <div>
+      {screen === 'login' && (
+        <LoginScreen
+          onStudentLogin={handleStudentLogin}
+          onTeacherClick={handleTeacherClick}
+        />
+      )}
+      {screen === 'student' && user && (
+        <StudentView
+          user={user}
+          topics={topics}
+          onTeacherClick={handleTeacherClick}
+          onLogout={handleLogout}
+        />
+      )}
+      {screen === 'teacher' && (
+        <TeacherView
+          topics={topics}
+          setTopics={setTopics}
+          onBack={handleBack}
+        />
+      )}
+
+      {/* 교사 모달은 screen과 독립적으로 렌더 */}
+      {showAdmin && (
+        <AdminModal
+          onOk={handleAdminOk}
+          onClose={() => setShowAdmin(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
